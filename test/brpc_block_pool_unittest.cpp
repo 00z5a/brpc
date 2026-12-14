@@ -21,6 +21,8 @@
 #include <gflags/gflags.h>
 #if BRPC_WITH_RDMA
 #include "bthread/bthread.h"
+#include "butil/memory/scope_guard.h"
+#include "butil/thread_local.h"
 #include "butil/time.h"
 #include "brpc/rdma/block_pool.h"
 
@@ -36,6 +38,7 @@ DECLARE_int32(rdma_memory_pool_initial_size_mb);
 DECLARE_int32(rdma_memory_pool_increase_size_mb);
 DECLARE_int32(rdma_memory_pool_max_regions);
 DECLARE_int32(rdma_memory_pool_buckets);
+DECLARE_int32(rdma_memory_pool_tls_cache_num);
 extern void DestroyBlockPool();
 extern int GetBlockType(void* buf);
 extern size_t GetGlobalLen(int block_type);
@@ -208,6 +211,99 @@ TEST_F(BlockPoolTest, dump_info) {
     DeallocBlock(buf);
     DumpMemoryPoolInfo(std::cout);
     DestroyBlockPool();
+}
+
+TEST_F(BlockPoolTest, no_leak_with_small_tls_cache) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    for (int cache_num : {0, 1}) {
+        FLAGS_rdma_memory_pool_tls_cache_num = cache_num;
+        ASSERT_TRUE(InitBlockPool(DummyCallback));
+        auto destroy = butil::MakeScopeGuard([] { DestroyBlockPool(); });
+        // The only region has 8192 blocks, fewer than the rounds.
+        for (int i = 0; i < 10000; ++i) {
+            void* buf1 = AllocBlock(GetBlockSize(0));
+            void* buf2 = AllocBlock(GetBlockSize(0));
+            ASSERT_TRUE(buf1 != nullptr && buf2 != nullptr)
+                << "cache_num=" << cache_num << " round=" << i;
+            DeallocBlock(buf1);
+            DeallocBlock(buf2);
+        }
+    }
+}
+
+// Leave single blocks in the global list, which are the ones that AllocBlock
+// moves into the tls cache.
+static void FillGlobalListWithSingleBlocks() {
+    void* buf[256];
+    for (void*& b : buf) {
+        b = AllocBlock(GetBlockSize(0));
+        ASSERT_TRUE(b != nullptr);
+    }
+    for (void* b : buf) {
+        DeallocBlock(b);
+    }
+}
+
+static void* AllocOneBlock(void* slot) {
+    *static_cast<void**>(slot) = AllocBlock(GetBlockSize(0));
+    return nullptr;
+}
+
+TEST_F(BlockPoolTest, no_leak_when_allocating_thread_exits) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    ASSERT_TRUE(InitBlockPool(DummyCallback));
+    auto destroy = butil::MakeScopeGuard([] { DestroyBlockPool(); });
+    ASSERT_NO_FATAL_FAILURE(FillGlobalListWithSingleBlocks());
+
+    const size_t before = GetGlobalLen(0);
+    void* buf = nullptr;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, AllocOneBlock, &buf));
+    ASSERT_EQ(0, pthread_join(tid, nullptr));
+    ASSERT_TRUE(buf != nullptr);
+    // Only the block still in use may be missing.
+    EXPECT_EQ(before - GetBlockSize(0), GetGlobalLen(0));
+
+    DeallocBlock(buf);
+}
+
+static void DeallocSlot(void* slot) {
+    DeallocBlock(*static_cast<void**>(slot));
+}
+
+static void* AllocAndDeallocAtExit(void* slot) {
+    // IOBuf registers the callback releasing its cached blocks before it
+    // allocates the first one, so that callback runs after the pool's.
+    EXPECT_EQ(0, butil::thread_atexit(DeallocSlot, slot));
+    // Using the pool here registers its callback after DeallocSlot, so it
+    // runs first and DeallocSlot refills the cache.
+    DeallocBlock(AllocBlock(GetBlockSize(0)));
+    return AllocOneBlock(slot);
+}
+
+TEST_F(BlockPoolTest, no_leak_when_block_is_freed_at_thread_exit) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 64;
+    FLAGS_rdma_memory_pool_increase_size_mb = 64;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    ASSERT_TRUE(InitBlockPool(DummyCallback));
+    auto destroy = butil::MakeScopeGuard([] { DestroyBlockPool(); });
+    ASSERT_NO_FATAL_FAILURE(FillGlobalListWithSingleBlocks());
+
+    const size_t before = GetGlobalLen(0);
+    void* buf = nullptr;
+    pthread_t tid;
+    ASSERT_EQ(0, pthread_create(&tid, nullptr, AllocAndDeallocAtExit, &buf));
+    ASSERT_EQ(0, pthread_join(tid, nullptr));
+    ASSERT_TRUE(buf != nullptr);
+    EXPECT_EQ(before, GetGlobalLen(0));
 }
 
 #endif  // if BRPC_WITH_RDMA

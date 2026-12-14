@@ -89,6 +89,8 @@ static butil::Mutex* g_dump_mutex = nullptr;
 static BUTIL_THREAD_LOCAL(IdleNode*, tls_idle_list, nullptr);
 static BUTIL_THREAD_LOCAL(size_t, tls_idle_num, 0);
 static BUTIL_THREAD_LOCAL(bool, tls_inited, false);
+// Whether a recycle of tls_idle_list is pending at thread exit.
+static BUTIL_THREAD_LOCAL(bool, tls_recycle_registered, false);
 static butil::Mutex* g_tls_info_mutex = nullptr;
 static size_t g_tls_info_cnt = 0;
 static size_t* g_tls_info[1024];
@@ -337,6 +339,23 @@ static void MoveExpansionList2EmptyIdleList(int block_type, size_t index) {
     g_info->expansion_size[block_type][index] = 0;
 }
 
+void RecycleAll();
+
+static void RecycleAtThreadExit() {
+    // Thread-exit callbacks running after this one, such as the one releasing
+    // the blocks cached by IOBuf, may fill the list again.
+    tls_recycle_registered() = false;
+    RecycleAll();
+}
+
+// Must be called before blocks are put into tls_idle_list.
+static void RegisterTlsRecycle() {
+    if (!tls_recycle_registered()) {
+        tls_recycle_registered() = true;
+        butil::thread_atexit(RecycleAtThreadExit);
+    }
+}
+
 static void* AllocBlockFrom(int block_type) {
     bool locked = false;
     if (BAIDU_UNLIKELY(g_dump_enable)) {
@@ -358,6 +377,12 @@ static void* AllocBlockFrom(int block_type) {
         butil::return_object<IdleNode>(n);
         tls_idle_num()--;
         return ptr;
+    }
+
+    if (block_type == 0) {
+        // Blocks are moved to tls below, also for threads which never call
+        // DeallocBlock. Register before locking as it may allocate memory.
+        RegisterTlsRecycle();
     }
 
     size_t index = butil::fast_rand() % g_buckets;
@@ -493,9 +518,9 @@ int DeallocBlock(void* buf) {
     };
 
     if (block_type == 0 && tls_idle_num() < (uint32_t)FLAGS_rdma_memory_pool_tls_cache_num) {
+        RegisterTlsRecycle();
         if (!tls_inited()) {
             tls_inited() = true;
-            butil::thread_atexit(RecycleAll);
             BAIDU_SCOPED_LOCK(*g_tls_info_mutex);
             if (g_tls_info_cnt < 1024) {
                 g_tls_info[g_tls_info_cnt++] = &tls_idle_num();
@@ -509,7 +534,7 @@ int DeallocBlock(void* buf) {
 
     uint64_t index = ((uintptr_t)buf - r->start) * g_buckets / r->size;
     if (block_type == 0) {
-        size_t len = 0;
+        size_t len = node->len;
         // Recycle half the cached blocks in tls for default block size
         int num = FLAGS_rdma_memory_pool_tls_cache_num / 2;
         IdleNode* new_head = tls_idle_list();
@@ -519,11 +544,17 @@ int DeallocBlock(void* buf) {
             len += recycle_tail->len;
             new_head = new_head->next;
         }
+        // `node' is returned to the global list together with them, or alone
+        // if rdma_memory_pool_tls_cache_num is too small to have a half.
+        IdleNode* head = node;
         if (recycle_tail) {
-            BAIDU_SCOPED_LOCK(*g_info->lock[0][index]);
             recycle_tail->next = node;
+            head = tls_idle_list();
+        }
+        {
+            BAIDU_SCOPED_LOCK(*g_info->lock[0][index]);
             node->next = g_info->idle_list[0][index];
-            g_info->idle_list[0][index] = tls_idle_list();
+            g_info->idle_list[0][index] = head;
             g_info->idle_size[0][index] += len;
         }
         tls_idle_list() = new_head;
